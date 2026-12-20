@@ -1,0 +1,174 @@
+import cv2
+import time
+import threading
+import subprocess
+import numpy as np
+from ultralytics import YOLO
+
+
+# ============================================================
+MODEL_PATH = "runs/detect/train-2/weights/best.engine"
+STARTING_CAMERA_ID = 0
+STARTING_CONF_THRESH = 0.70
+IMG_SIZE = 640
+# ============================================================
+
+class ThreadedCamera:
+    def __init__(self, src=0):
+        self.src = src
+        self.cap = cv2.VideoCapture(self.src)
+        self.grabbed, self.frame = self.cap.read()
+        self.started = False
+        self.read_lock = threading.Lock()
+
+    def start(self):
+        if self.started:
+            return self
+        self.started = True
+        self.thread = threading.Thread(target=self.update, args=())
+        self.thread.daemon = True
+        self.thread.start()
+        return self
+
+    def update(self):
+        while self.started:
+            grabbed, frame = self.cap.read()
+            with self.read_lock:
+                self.grabbed = grabbed
+                self.frame = frame
+
+    def read(self):
+        with self.read_lock:
+            if self.frame is not None:
+                return self.grabbed, self.frame.copy()
+            return self.grabbed, None
+
+    def stop(self):
+        self.started = False
+        if hasattr(self, 'thread'):
+            self.thread.join()
+        self.cap.release()
+
+    def switch_camera(self, new_src):
+        self.stop()
+        self.src = new_src
+        self.cap = cv2.VideoCapture(self.src)
+        self.grabbed, self.frame = self.cap.read()
+        self.start()
+
+# ================ code for UI
+"""
+def draw_overlay(frame, fps, conf, cam_id):
+    """"""Draws a beautiful, modern UI overlay for presentations.""""""
+    overlay = frame.copy()
+    # Draw a semi-transparent dark background for text readability
+    cv2.rectangle(overlay, (5, 5), (380, 160), (0, 0, 0), -1)
+    frame = cv2.addWeighted(overlay, 0.6, frame, 0.4, 0)
+
+    # Text styling
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    color = (255, 255, 255) # White
+
+    cv2.putText(frame, f"FPS: {int(fps)}", (15, 35), font, 0.8, (0, 255, 0), 2)
+    cv2.putText(frame, f"Camera ID: {cam_id}", (15, 65), font, 0.6, color, 1)
+    cv2.putText(frame, f"Confidence: {int(conf * 100)}%", (15, 90), font, 0.6, color, 1)
+    
+    # Controls Help
+    cv2.putText(frame, "[C] Switch Cam", (15, 120), font, 0.5, (200, 200, 200), 1)
+    cv2.putText(frame, "[+]/[-] Conf | [S] Snap | [Q] Quit", (15, 145), font, 0.5, (200, 200, 200), 1)
+    
+    return frame
+"""
+def main():
+    print(f"Loading model from {MODEL_PATH}...")
+    try:
+        model = YOLO(MODEL_PATH)
+    except Exception as e:
+        print(f"ERROR: Could not load model.\n{e}")
+        return
+
+    cam_id = STARTING_CAMERA_ID
+    conf_threshold = STARTING_CONF_THRESH
+    
+    print(f"Opening camera {cam_id}...")
+    cam = ThreadedCamera(cam_id).start()
+
+    if not cam.grabbed:
+        print("ERROR: Could not open webcam.")
+        return
+
+    # Tracking FPS variables
+    prev_time = time.time()
+    fps = 0
+
+    print("--- System Ready ---")
+
+    while True:
+        success, frame = cam.read()
+        if not success or frame is None:
+            time.sleep(0.01)
+            continue
+
+        # 1. Run YOLO inference
+        results = model.predict(
+            source=frame, 
+            conf=conf_threshold, 
+            imgsz=IMG_SIZE, 
+            device=0, 
+            verbose=False
+        )
+
+        # 2. Plot boxes
+        annotated_frame = results[0].plot()
+
+        # 3. Calculate FPS
+        current_time = time.time()
+        fps = 1 / (current_time - prev_time)
+        prev_time = current_time
+
+        # 4. Draw Presentation Overlay
+        #annotated_frame = draw_overlay(annotated_frame, fps, conf_threshold, cam_id)
+        
+        # 5. Display
+        cv2.imshow("YOLO", annotated_frame)
+
+        # 6. Interactive Event Listener
+        key = cv2.waitKey(1) & 0xFF
+        
+        # [Q] Quit
+        if key == ord('q') or key == 27: 
+            break
+            
+        # [C] Camera Switcher
+        elif key == ord('c'):
+            print("Searching for next camera...")
+            next_id = cam_id + 1
+            test_cap = cv2.VideoCapture(next_id)
+            if test_cap.isOpened():
+                test_cap.release()
+                cam_id = next_id
+            else:
+                cam_id = 0 # Loop back to default
+            cam.switch_camera(cam_id)
+            
+        # [+] Increase Confidence (works with = or + key)
+        elif key == ord('=') or key == ord('+'):
+            conf_threshold = min(1.0, conf_threshold + 0.05)
+            
+        # [-] Decrease Confidence
+        elif key == ord('-'):
+            conf_threshold = max(0.05, conf_threshold - 0.05)
+            
+        # [S] Snapshot
+        elif key == ord('s'):
+            filename = f"snapshot_{int(time.time())}.jpg"
+            cv2.imwrite(filename, annotated_frame)
+            print(f"Saved snapshot: {filename}")
+
+    # Clean up
+    cam.stop()
+    cv2.destroyAllWindows()
+    print("Application closed.")
+
+if __name__ == "__main__":
+    main()
